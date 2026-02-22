@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>我的雲端計數器 - My Counter</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;700&display=swap');
+        body { font-family: 'Inter', sans-serif; }
+        .counter-animate { transition: transform 0.1s ease-in-out; }
+        .counter-animate:active { transform: scale(0.95); }
+        .custom-scrollbar::-webkit-scrollbar { width: 4px; }
+        .custom-scrollbar::-webkit-scrollbar-track { background: transparent; }
+        .custom-scrollbar::-webkit-scrollbar-thumb { background: #e2e8f0; border-radius: 10px; }
+        [v-cloak] { display: none; }
+    </style>
+</head>
+<body class="bg-slate-50 min-h-screen flex items-center justify-center p-6">
+
+    <div id="app" class="bg-white p-8 rounded-3xl shadow-2xl max-w-sm w-full border border-slate-100 flex flex-col gap-6 relative overflow-hidden">
+        <!-- 雲端狀態指示燈 -->
+        <div class="absolute top-4 right-4 flex items-center gap-2">
+            <div id="sync-indicator" class="w-2 h-2 rounded-full bg-slate-300"></div>
+            <span id="sync-text" class="text-[10px] text-slate-400 font-bold uppercase tracking-tighter">離線中</span>
+        </div>
+
+        <div class="text-center">
+            <h1 class="text-slate-400 text-xs font-bold uppercase tracking-widest mb-2">
+                Cloud Counter Pro
+            </h1>
+            
+            <!-- 數值顯示區 -->
+            <div class="py-4">
+                <span id="counter-value" class="text-8xl font-black text-slate-800 tabular-nums">0</span>
+            </div>
+        </div>
+
+        <!-- 主操作區 -->
+        <div class="flex flex-col gap-3">
+            <div class="flex gap-3">
+                <button onclick="changeValue(-1)" class="counter-animate flex-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold py-5 rounded-2xl text-3xl transition-colors">
+                    -
+                </button>
+                <button onclick="changeValue(1)" class="counter-animate flex-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-5 rounded-2xl text-3xl shadow-lg shadow-indigo-200 transition-all">
+                    +
+                </button>
+            </div>
+            
+            <button id="save-btn" onclick="saveToCloud()" disabled class="counter-animate w-full bg-slate-100 text-slate-400 font-bold py-4 rounded-2xl transition-all flex items-center justify-center gap-2">
+                <span id="save-btn-text">正在連接雲端...</span>
+            </button>
+
+            <div class="flex justify-between px-2">
+                <button onclick="resetValue()" class="text-slate-400 hover:text-slate-600 font-medium text-sm transition-colors">
+                    重置數值
+                </button>
+                <button onclick="clearCloudRecords()" class="text-slate-400 hover:text-red-500 font-medium text-sm transition-colors">
+                    清空雲端記錄
+                </button>
+            </div>
+        </div>
+
+        <!-- 雲端記錄清單 -->
+        <div class="border-t border-slate-100 pt-6">
+            <h2 class="text-slate-500 text-xs font-bold uppercase tracking-widest mb-4 flex justify-between items-center">
+                <span>雲端同步記錄</span>
+                <span id="record-count" class="bg-slate-100 text-slate-500 px-2 py-0.5 rounded-full text-[10px]">0</span>
+            </h2>
+            <div id="records-container" class="space-y-2 max-h-48 overflow-y-auto custom-scrollbar pr-1">
+                <div class="text-slate-300 italic text-center py-8 text-sm">正在從雲端載入...</div>
+            </div>
+        </div>
+
+        <div id="user-info" class="text-[10px] text-center text-slate-300 font-mono mt-2 break-all"></div>
+    </div>
+
+    <!-- Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot, collection, query, updateDoc, deleteDoc, arrayUnion } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // --- 1. 初始化環境變數 ---
+        const firebaseConfig = JSON.parse(__firebase_config);
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+
+        // 全域變數供按鈕調用
+        window.changeValue = changeValue;
+        window.resetValue = resetValue;
+        window.saveToCloud = saveToCloud;
+        window.clearCloudRecords = clearCloudRecords;
+
+        let currentCount = 0;
+        let userId = null;
+        let userDocRef = null;
+
+        const counterDisplay = document.getElementById('counter-value');
+        const syncIndicator = document.getElementById('sync-indicator');
+        const syncText = document.getElementById('sync-text');
+        const saveBtn = document.getElementById('save-btn');
+        const saveBtnText = document.getElementById('save-btn-text');
+        const recordsContainer = document.getElementById('records-container');
+        const recordCountLabel = document.getElementById('record-count');
+        const userInfo = document.getElementById('user-info');
+
+        // --- 2. 身份驗證 (MANDATORY RULE 3) ---
+        async function initAuth() {
+            try {
+                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                    await signInWithCustomToken(auth, __initial_auth_token);
+                } else {
+                    await signInAnonymously(auth);
+                }
+            } catch (error) {
+                console.error("Auth failed:", error);
+                updateSyncStatus('error', '驗證失敗');
+            }
+        }
+
+        onAuthStateChanged(auth, (user) => {
+            if (user) {
+                userId = user.uid;
+                userInfo.innerText = `User ID: ${userId}`;
+                // 使用嚴格路徑 (MANDATORY RULE 1)
+                userDocRef = doc(db, 'artifacts', appId, 'users', userId, 'counter_data', 'state');
+                setupRealtimeSync();
+                enableUI();
+            }
+        });
+
+        // --- 3. 資料同步邏輯 ---
+        function setupRealtimeSync() {
+            // 監聽雲端資料 (MANDATORY RULE 2: 簡單查詢)
+            onSnapshot(userDocRef, (docSnap) => {
+                if (docSnap.exists()) {
+                    const data = docSnap.data();
+                    renderRecords(data.history || []);
+                } else {
+                    // 初始化雲端文檔
+                    setDoc(userDocRef, { history: [] }, { merge: true });
+                    renderRecords([]);
+                }
+                updateSyncStatus('success', '已連線');
+            }, (error) => {
+                console.error("Sync error:", error);
+                updateSyncStatus('error', '同步出錯');
+            });
+        }
+
+        // --- 4. 功能函數 ---
+        function changeValue(delta) {
+            currentCount += delta;
+            updateCounterUI();
+        }
+
+        function resetValue() {
+            currentCount = 0;
+            updateCounterUI();
+        }
+
+        async function saveToCloud() {
+            if (!userId) return;
+            
+            const timestamp = new Date().toLocaleTimeString('zh-TW', { hour12: false });
+            const newRecord = { value: currentCount, time: timestamp, id: Date.now() };
+
+            updateSyncStatus('loading', '儲存中...');
+            
+            try {
+                await updateDoc(userDocRef, {
+                    history: arrayUnion(newRecord)
+                });
+                updateSyncStatus('success', '已儲存');
+            } catch (e) {
+                // 如果文檔不存在則先建立
+                await setDoc(userDocRef, { history: [newRecord] }, { merge: true });
+                updateSyncStatus('success', '已儲存');
+            }
+        }
+
+        async function clearCloudRecords() {
+            if (!userId || !confirm("確定要刪除所有雲端記錄嗎？")) return;
+            updateSyncStatus('loading', '清理中...');
+            await setDoc(userDocRef, { history: [] });
+            updateSyncStatus('success', '已清空');
+        }
+
+        // --- 5. 介面更新函數 ---
+        function updateCounterUI() {
+            counterDisplay.innerText = currentCount;
+            counterDisplay.style.color = currentCount > 0 ? '#4f46e5' : (currentCount < 0 ? '#ef4444' : '#1e293b');
+        }
+
+        function renderRecords(history) {
+            recordCountLabel.innerText = history.length;
+            if (history.length === 0) {
+                recordsContainer.innerHTML = '<div class="text-slate-300 italic text-center py-8 text-sm">尚無雲端記錄</div>';
+                return;
+            }
+
+            // 倒序排列顯示最新的
+            const sorted = [...history].reverse();
+            recordsContainer.innerHTML = sorted.map(rec => `
+                <div class="flex justify-between items-center bg-slate-50 p-4 rounded-2xl border border-slate-100 transition-all hover:border-indigo-100">
+                    <div class="flex flex-col">
+                        <span class="text-[10px] text-slate-400 font-bold uppercase tracking-tighter">數值</span>
+                        <span class="font-black text-slate-700 text-lg">${rec.value}</span>
+                    </div>
+                    <div class="text-right">
+                        <span class="text-[10px] text-slate-400 font-bold uppercase tracking-tighter">時間</span>
+                        <div class="text-xs text-slate-500 font-medium">${rec.time}</div>
+                    </div>
+                </div>
+            `).join('');
+        }
+
+        function updateSyncStatus(type, text) {
+            syncText.innerText = text;
+            syncIndicator.className = "w-2 h-2 rounded-full " + 
+                (type === 'success' ? 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.5)]' : 
+                 type === 'error' ? 'bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.5)]' : 
+                 'bg-amber-500 animate-pulse');
+        }
+
+        function enableUI() {
+            saveBtn.disabled = false;
+            saveBtn.classList.remove('bg-slate-100', 'text-slate-400');
+            saveBtn.classList.add('bg-emerald-500', 'hover:bg-emerald-600', 'text-white', 'shadow-md', 'shadow-emerald-100');
+            saveBtnText.innerText = "儲存到雲端";
+        }
+
+        // 啟動驗證
+        initAuth();
+    </script>
+</body>
+</html>
